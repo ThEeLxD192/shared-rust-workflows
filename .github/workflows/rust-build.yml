@@ -1,5 +1,5 @@
 # Reusable: lints (Clippy, warnings are errors), tests and builds one Rust
-# package, on Linux and optionally Windows. An app calls it on every push
+# package (with --locked when Cargo.lock is committed), on Linux and optionally Windows. An app calls it on every push
 # and pull request; rust-release.yml calls it with the new version applied.
 #
 #   jobs:
@@ -108,15 +108,25 @@ jobs:
           workspaces: ${{ github.event.repository.name }}
           save-if: ${{ github.ref_name == github.event.repository.default_branch }}
 
+      # Libraries do not commit Cargo.lock: only a committed one is enforced.
+      - name: Lock file
+        run: |
+          if git -C "$APP" ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+            echo "LOCKED=--locked" >> "$GITHUB_ENV"
+          else
+            echo "LOCKED=" >> "$GITHUB_ENV"
+            echo "No Cargo.lock committed: dependencies resolve fresh."
+          fi
+
       - name: Clippy
-        run: cargo clippy --release --locked --all-targets --manifest-path "$APP/Cargo.toml" -- -D warnings
+        run: cargo clippy --release ${LOCKED:+"$LOCKED"} --all-targets --manifest-path "$APP/Cargo.toml" -- -D warnings
 
       - name: Test
-        run: cargo test --release --locked --manifest-path "$APP/Cargo.toml"
+        run: cargo test --release ${LOCKED:+"$LOCKED"} --manifest-path "$APP/Cargo.toml"
 
       - name: Build
         if: inputs.binaries != ''
-        run: cargo build --release --locked --manifest-path "$APP/Cargo.toml"
+        run: cargo build --release ${LOCKED:+"$LOCKED"} --manifest-path "$APP/Cargo.toml"
 
       - name: Name them for the release
         if: inputs.binaries != ''
