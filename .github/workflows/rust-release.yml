@@ -1,0 +1,255 @@
+# Reusable: publishes a release of one Rust package. The app's own
+# workflow is started by hand (workflow_dispatch) with patch (0.1.0 → 0.1.1),
+# minor (→ 0.2.0) or major (→ 1.0.0):
+#
+#   jobs:
+#     release:
+#       uses: ThEeLxD192/shared-rust-workflows/.github/workflows/rust-release.yml@v1
+#       with:
+#         release_type: ${{ inputs.release_type }}
+#         binaries: notifctl
+#         siblings: egui-theme egui-wayland
+#       permissions:
+#         contents: write
+#
+# The version is raised in Cargo.toml and Cargo.lock, the siblings are
+# pinned to the commits they are at now, everything is built and tested
+# with that (rust-build.yml), and only then is the
+# "chore(release): vX.Y.Z" commit pushed to the default branch with its
+# tag, and the release published with the binaries and SHA256SUMS. Its
+# notes name the sibling commits it was built with.
+
+name: Rust release
+
+on:
+  workflow_call:
+    inputs:
+      release_type:
+        description: "patch, minor or major"
+        type: string
+        required: true
+      binaries:
+        description: "Space-separated binaries to publish"
+        type: string
+        required: true
+      windows:
+        description: "Publish Windows builds too"
+        type: boolean
+        default: false
+      siblings:
+        description: "Space-separated repositories of the same owner to clone beside it"
+        type: string
+        default: ""
+      apt_packages:
+        description: "Ubuntu packages to install before building"
+        type: string
+        default: "libwayland-dev libxkbcommon-dev pkg-config"
+
+permissions:
+  contents: read
+
+# One release of a repository at a time.
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release version
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.bump.outputs.tag_name }}
+      siblings: ${{ steps.pin.outputs.siblings }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Bump version
+        id: bump
+        env:
+          BUMP: ${{ inputs.release_type }}
+        run: |
+          set -euo pipefail
+          # The [package]: one name and one three-part SemVer version.
+          read_package() {
+            awk -v key="$1" '
+              /^\[/ { section = ($0 == "[package]") }
+              section && $0 ~ "^" key " = \"[^\"]+\"$" { split($0, p, "\""); v = p[2]; n++ }
+              END { if (n != 1) exit 1; print v }
+            ' Cargo.toml
+          }
+          name=$(read_package name) || { echo "Cargo.toml must declare one [package] name." >&2; exit 1; }
+          current=$(read_package version) || { echo "Cargo.toml must declare one [package] version." >&2; exit 1; }
+          if [[ ! $current =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "The version must be a three-part SemVer, not $current." >&2
+            exit 1
+          fi
+          # Cargo.lock must agree before anything changes.
+          locked=$(awk -v pkg_name="$name" '
+            /^\[\[package\]\]$/ { pkg = "" }
+            /^name = "/ { split($0, p, "\""); pkg = p[2] }
+            /^version = "/ && pkg == pkg_name { split($0, p, "\""); print p[2] }
+          ' Cargo.lock)
+          if [[ $locked != "$current" ]]; then
+            echo "Cargo.lock has $name ${locked:-missing}, Cargo.toml $current." >&2
+            exit 1
+          fi
+
+          IFS=. read -r major minor patch <<< "$current"
+          case "$BUMP" in
+            patch) patch=$((patch + 1)) ;;
+            minor) minor=$((minor + 1)); patch=0 ;;
+            major) major=$((major + 1)); minor=0; patch=0 ;;
+            *) echo "Unknown release type: $BUMP. Use patch, minor or major." >&2; exit 1 ;;
+          esac
+          new="$major.$minor.$patch"
+
+          awk -v v="$new" '
+            /^\[/ { section = ($0 == "[package]") }
+            section && /^version = "[^"]+"$/ { sub(/"[^"]+"/, "\"" v "\"") }
+            { print }
+          ' Cargo.toml > "$RUNNER_TEMP/Cargo.toml"
+          awk -v v="$new" -v pkg_name="$name" '
+            /^\[\[package\]\]$/ { pkg = "" }
+            /^name = "/ { split($0, p, "\""); pkg = p[2] }
+            /^version = "/ && pkg == pkg_name { sub(/"[^"]+"/, "\"" v "\"") }
+            { print }
+          ' Cargo.lock > "$RUNNER_TEMP/Cargo.lock"
+          mkdir -p "$RUNNER_TEMP/version"
+          mv "$RUNNER_TEMP/Cargo.toml" "$RUNNER_TEMP/Cargo.lock" "$RUNNER_TEMP/version/"
+
+          echo "Bumping $name: $current -> $new ($BUMP)"
+          echo "tag_name=v$new" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the new version
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-version
+          path: ${{ runner.temp }}/version/
+          if-no-files-found: error
+          retention-days: 7
+
+      # Every build of the release, and its notes, use the same commits.
+      - name: Pin siblings
+        id: pin
+        env:
+          SIBLINGS: ${{ inputs.siblings }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          pinned=()
+          for name in $SIBLINGS; do
+            commit=$(git ls-remote "https://github.com/$OWNER/$name.git" HEAD | cut -f1)
+            [[ -n $commit ]] || { echo "No HEAD for $OWNER/$name." >&2; exit 1; }
+            pinned+=("$name@$commit")
+          done
+          echo "siblings=${pinned[*]}" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "${pinned[@]}"
+
+  build:
+    name: Build and test
+    needs: prepare
+    uses: ./.github/workflows/rust-build.yml
+    with:
+      binaries: ${{ inputs.binaries }}
+      windows: ${{ inputs.windows }}
+      siblings: ${{ needs.prepare.outputs.siblings }}
+      apt_packages: ${{ inputs.apt_packages }}
+      version_artifact: release-version
+
+  publish:
+    name: Publish GitHub release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.tag_name }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Checkout validated candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download programs
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: release-{Linux,Windows}
+          path: release-assets
+          merge-multiple: true
+
+      - name: Download new version
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-version
+          path: ${{ runner.temp }}/version
+
+      - name: Checksums
+        working-directory: release-assets
+        env:
+          BINARIES: ${{ inputs.binaries }}
+          WINDOWS: ${{ inputs.windows }}
+        run: |
+          set -euo pipefail
+          ls -la
+          for binary in $BINARIES; do
+            test -f "$binary-x86_64-linux" || { echo "Missing $binary-x86_64-linux" >&2; exit 1; }
+            if [[ $WINDOWS == true ]]; then
+              test -f "$binary-x86_64-windows.exe" || { echo "Missing $binary-x86_64-windows.exe" >&2; exit 1; }
+            fi
+          done
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      # A rerun after a failure further down finds the commit and tag
+      # already pushed and goes on to the release.
+      - name: Publish version commit and tag
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${RELEASE_TAG}" >/dev/null; then
+            git fetch origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+            release_parent=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}^")
+            if [[ "$release_parent" != "$GITHUB_SHA" ]]; then
+              echo "Existing tag ${RELEASE_TAG} does not belong to this release candidate." >&2
+              exit 1
+            fi
+            echo "Found the version commit and tag from a previous run."
+          else
+            cp "$RUNNER_TEMP/version/Cargo.toml" "$RUNNER_TEMP/version/Cargo.lock" .
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add Cargo.toml Cargo.lock
+            git commit -m "chore(release): ${RELEASE_TAG}"
+            git tag "${RELEASE_TAG}"
+            git push --atomic origin "HEAD:refs/heads/${DEFAULT_BRANCH}" "refs/tags/${RELEASE_TAG}"
+          fi
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIBLINGS: ${{ needs.prepare.outputs.siblings }}
+          OWNER: ${{ github.repository_owner }}
+          APP: ${{ github.event.repository.name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            exit 0
+          fi
+          notes=""
+          if [[ -n $SIBLINGS ]]; then
+            notes="Built with:"$'\n'
+            for sibling in $SIBLINGS; do
+              name=${sibling%%@*}
+              commit=${sibling#*@}
+              notes+="- $name [${commit:0:7}](https://github.com/$OWNER/$name/commit/$commit)"$'\n'
+            done
+          fi
+          gh release create "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
+            --title "$APP $RELEASE_TAG" --notes "$notes" --generate-notes --verify-tag
